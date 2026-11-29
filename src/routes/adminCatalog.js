@@ -1,16 +1,20 @@
 /* =========================================================
-   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 y 2)
+   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1, 2 y 3)
    =========================================================
    Rutas (TODAS exigen sesión de administrador válida):
      GET  /admin/products                 listado de productos con precios y stock por variante
      GET  /admin/products/:id             detalle de un producto + historial de cambios
      POST /admin/products/:id/price       cambia precio y/o precio tachado ("Promo vigente")
      POST /admin/products/:id/stock       cambia el stock de UNA variante (color o producto simple)
+     POST /admin/products/:id/active      activa o desactiva un producto (visible / oculto en la tienda)
      GET  /admin/catalog/history          últimos cambios del catálogo (todos los productos)
 
    Alcance de esta etapa (lo demás queda explícitamente fuera):
-   - Solo se ESCRIBE: products.price, products.compare_price y variants.stock.
+   - Solo se ESCRIBE: products.price, products.compare_price, products.active y variants.stock.
      Nada más de products/variants/categories se modifica. No se crean ni se borran productos.
+   - Desactivar NO borra nada: el producto, sus variantes, su stock y sus pedidos quedan intactos.
+     Un producto inactivo no se lista en la API pública y orders.js (sin modificar) rechaza
+     cualquier compra que lo incluya. Los pedidos ya creados no se ven afectados.
    - Nunca se toca orders, order_items, payments ni los archivos de checkout/pagos/envíos.
    - El stock se cambia con el MISMO bloqueo de fila que usa la compra (SELECT ... FOR UPDATE
      sobre la variante): una compra simultánea y un cambio del panel se ordenan, no se pisan.
@@ -318,6 +322,34 @@ async function changeStock(req, res) {
   res.json({ product: await loadProduct(id), changed: info.changed });
 }
 
+async function changeActive(req, res) {
+  await ensureCatalogSchema();
+  const id = parseProductId(req.params.id);
+  if (!id) throw new HttpError(400, "Producto inválido");
+  const body = req.body || {};
+  if (typeof body.active !== "boolean") throw new HttpError(400, "Indicá si el producto queda activo o inactivo.");
+  if (typeof body.from !== "boolean") throw new HttpError(400, "Falta el estado anterior (recargá el producto).");
+
+  const info = await inTx(async (client) => {
+    const p = (await client.query(`SELECT id, name, active FROM products WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+    if (!p) throw new HttpError(404, "Producto no encontrado");
+    const cur = !!p.active;
+    if (cur !== body.from) throw new HttpError(409, "El estado del producto cambió mientras editabas. Recargá el producto y volvé a intentar.");
+    if (body.active === cur) return { productId: id, changed: false };
+    if (!body.active) {
+      // La tienda se apoya en que la API devuelva al menos un producto activo.
+      const n = (await client.query(`SELECT COUNT(*) AS n FROM products WHERE active = $1`, [true])).rows[0].n;
+      if (Number(n) <= 1) throw new HttpError(409, "No se puede desactivar el último producto activo: la tienda quedaría vacía.");
+    }
+    await client.query(`UPDATE products SET active = $1 WHERE id = $2`, [body.active, id]);
+    await addEvent(client, req.admin.username, p, null, "activo", cur ? "Activo" : "Inactivo", body.active ? "Activo" : "Inactivo");
+    return { productId: id, changed: true, active: [cur, body.active] };
+  });
+
+  if (info.changed) await A.audit(req.admin.username, "catalogo_activo", req.admin.ip, info);
+  res.json({ product: await loadProduct(id), changed: info.changed });
+}
+
 // ---------- envoltorio de errores ----------
 function wrap(fn) {
   return async (req, res) => {
@@ -337,6 +369,7 @@ if (A.getConfig().enabled) {
   router.get("/admin/products/:id", noStore, A.requireAdmin, wrap(getProduct));
   router.post("/admin/products/:id/price", noStore, A.requireAdmin, wrap(changePrice));
   router.post("/admin/products/:id/stock", noStore, A.requireAdmin, wrap(changeStock));
+  router.post("/admin/products/:id/active", noStore, A.requireAdmin, wrap(changeActive));
 }
 
 module.exports = router;
