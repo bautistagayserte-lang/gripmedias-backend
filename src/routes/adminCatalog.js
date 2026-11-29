@@ -1,5 +1,5 @@
 /* =========================================================
-   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1, 2 y 3)
+   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 a 4)
    =========================================================
    Rutas (TODAS exigen sesión de administrador válida):
      GET  /admin/products                 listado de productos con precios y stock por variante
@@ -7,10 +7,13 @@
      POST /admin/products/:id/price       cambia precio y/o precio tachado ("Promo vigente")
      POST /admin/products/:id/stock       cambia el stock de UNA variante (color o producto simple)
      POST /admin/products/:id/active      activa o desactiva un producto (visible / oculto en la tienda)
+     POST /admin/products/:id/details     cambia nombre, descripción, marca y/o categoría
      GET  /admin/catalog/history          últimos cambios del catálogo (todos los productos)
 
    Alcance de esta etapa (lo demás queda explícitamente fuera):
-   - Solo se ESCRIBE: products.price, products.compare_price, products.active y variants.stock.
+   - Solo se ESCRIBE: products.price, products.compare_price, products.active, products.name,
+     products.description, products.brand, products.category_id y variants.stock.
+     La categoría se ELIGE entre las que ya existen (no se crean ni se renombran categorías).
      Nada más de products/variants/categories se modifica. No se crean ni se borran productos.
    - Desactivar NO borra nada: el producto, sus variantes, su stock y sus pedidos quedan intactos.
      Un producto inactivo no se lista en la API pública y orders.js (sin modificar) rechaza
@@ -36,6 +39,9 @@ const MAX_PRICE = 99999999; // la columna es NUMERIC(12,2)
 const MAX_STOCK = 100000;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,99}$/; // ids de producto: slugs como 'remera-termica-calcio'
 const HISTORY_LIMIT = 50;
+const NAME_MAX = 100;
+const BRAND_MAX = 60;
+const DESC_MAX = 500;
 
 // ---------- esquema (solo tabla NUEVA, idempotente) ----------
 const SCHEMA_SQL = [
@@ -107,6 +113,24 @@ function parseStock(v, label) {
   return v;
 }
 
+/* Texto libre del catálogo (nombre, marca, descripción). La tienda pública inserta estos textos
+   en el HTML, así que se rechaza todo lo que pueda abrir una etiqueta o romper un atributo:
+   < > " ` y caracteres de control / invisibles / de dirección de texto. Los espacios y saltos
+   de línea se normalizan a un solo espacio. */
+const BAD_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/;
+function cleanText(v, label, { max, required, noQuotes }) {
+  if (typeof v !== "string") throw new HttpError(400, `${label}: texto inválido.`);
+  const t = v.replace(/[\t\r\n]+/g, " ").replace(/ {2,}/g, " ").trim();
+  if (BAD_CHARS_RE.test(t)) throw new HttpError(400, `${label}: contiene caracteres no permitidos.`);
+  if (/[<>`]/.test(t) || (noQuotes && t.includes('"'))) {
+    throw new HttpError(400, `${label}: no puede contener los símbolos < > \` ${noQuotes ? 'ni comillas dobles (")' : ""}`.trim() + ".");
+  }
+  if (required && !t) throw new HttpError(400, `${label}: no puede quedar vacío.`);
+  if (t.length > max) throw new HttpError(400, `${label}: máximo ${max} caracteres (tiene ${t.length}).`);
+  return t;
+}
+const norm = (v) => (v === null || v === undefined ? "" : String(v));
+
 function money(n) {
   return n === null || n === undefined ? null : String(n);
 }
@@ -146,7 +170,7 @@ function shapeEvent(e) {
   };
 }
 
-const PRODUCT_COLS = `p.id, p.name, p.brand, p.mode, p.price, p.compare_price, p.active, c.name AS category_name`;
+const PRODUCT_COLS = `p.id, p.name, p.brand, p.description, p.category_id, p.mode, p.price, p.compare_price, p.active, c.name AS category_name`;
 
 // ---------- lecturas ----------
 async function listProducts(req, res) {
@@ -182,7 +206,14 @@ async function loadProduct(id) {
       [id]
     )
   ).rows;
-  return { ...shapeProduct(p, vars), history: hist.map(shapeEvent) };
+  const cats = (await pool.query(`SELECT id, name FROM categories ORDER BY sort_order, id`)).rows;
+  return {
+    ...shapeProduct(p, vars),
+    description: p.description === null ? "" : p.description,
+    categoryId: p.category_id,
+    categories: cats.map((c) => ({ id: c.id, name: c.name })),
+    history: hist.map(shapeEvent),
+  };
 }
 
 async function getProduct(req, res) {
@@ -350,6 +381,78 @@ async function changeActive(req, res) {
   res.json({ product: await loadProduct(id), changed: info.changed });
 }
 
+async function changeDetails(req, res) {
+  await ensureCatalogSchema();
+  const id = parseProductId(req.params.id);
+  if (!id) throw new HttpError(400, "Producto inválido");
+  const body = req.body || {};
+  const from = body.from;
+  if (!from || typeof from !== "object") throw new HttpError(400, "Falta el valor anterior (recargá el producto).");
+
+  // Solo estos cuatro campos; cualquier otro se ignora. Cada campo enviado exige su valor anterior.
+  const want = {};
+  if (body.name !== undefined) want.name = cleanText(body.name, "Nombre", { max: NAME_MAX, required: true, noQuotes: true });
+  if (body.brand !== undefined) want.brand = cleanText(body.brand, "Marca", { max: BRAND_MAX, required: false, noQuotes: true });
+  if (body.description !== undefined) want.description = cleanText(body.description, "Descripción", { max: DESC_MAX, required: false, noQuotes: false });
+  if (body.categoryId !== undefined) {
+    if (!Number.isInteger(body.categoryId) || body.categoryId < 1) throw new HttpError(400, "Categoría inválida.");
+    want.categoryId = body.categoryId;
+  }
+  const fields = Object.keys(want);
+  if (!fields.length) throw new HttpError(400, "No hay nada para guardar.");
+  for (const f of fields) {
+    if (from[f] === undefined) throw new HttpError(400, "Falta el valor anterior (recargá el producto).");
+  }
+
+  const info = await inTx(async (client) => {
+    const p = (await client.query(`SELECT id, name, brand, description, category_id FROM products WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+    if (!p) throw new HttpError(404, "Producto no encontrado");
+    const cur = { name: norm(p.name), brand: norm(p.brand), description: norm(p.description), categoryId: p.category_id };
+
+    for (const f of fields) {
+      const sent = f === "categoryId" ? from[f] : norm(from[f]);
+      if (sent !== cur[f]) throw new HttpError(409, "Este producto cambió mientras lo editabas. Recargalo y volvé a intentar.");
+    }
+
+    let newCatName = null;
+    let oldCatName = null;
+    if (want.categoryId !== undefined) {
+      const c = (await client.query(`SELECT id, name FROM categories WHERE id = $1`, [want.categoryId])).rows[0];
+      if (!c) throw new HttpError(400, "La categoría elegida no existe.");
+      newCatName = c.name;
+      oldCatName = (await client.query(`SELECT name FROM categories WHERE id = $1`, [cur.categoryId])).rows[0];
+      oldCatName = oldCatName ? oldCatName.name : null;
+    }
+
+    // Solo se actualizan las columnas que realmente cambian, en orden fijo.
+    const COLS = [["name", "name"], ["description", "description"], ["brand", "brand"], ["categoryId", "category_id"]];
+    const sets = [];
+    const params = [];
+    const changed = [];
+    for (const [key, col] of COLS) {
+      if (want[key] === undefined) continue;
+      if (want[key] === cur[key]) continue;
+      params.push(key === "categoryId" || key === "name" ? want[key] : want[key] === "" ? null : want[key]);
+      sets.push(`${col} = $${params.length}`);
+      changed.push(key);
+    }
+    if (!sets.length) return { productId: id, changed: [] };
+    params.push(id);
+    await client.query(`UPDATE products SET ${sets.join(", ")} WHERE id = $${params.length}`, params);
+
+    const LABEL = { name: "nombre", description: "descripcion", brand: "marca", categoryId: "categoria" };
+    for (const key of changed) {
+      const fromV = key === "categoryId" ? oldCatName : cur[key];
+      const toV = key === "categoryId" ? newCatName : want[key];
+      await addEvent(client, req.admin.username, p, null, LABEL[key], fromV, toV);
+    }
+    return { productId: id, changed: changed.map((k) => LABEL[k]) };
+  });
+
+  if (info.changed.length) await A.audit(req.admin.username, "catalogo_datos", req.admin.ip, info); // solo qué campos, no los textos
+  res.json({ product: await loadProduct(id), changed: info.changed });
+}
+
 // ---------- envoltorio de errores ----------
 function wrap(fn) {
   return async (req, res) => {
@@ -370,6 +473,7 @@ if (A.getConfig().enabled) {
   router.post("/admin/products/:id/price", noStore, A.requireAdmin, wrap(changePrice));
   router.post("/admin/products/:id/stock", noStore, A.requireAdmin, wrap(changeStock));
   router.post("/admin/products/:id/active", noStore, A.requireAdmin, wrap(changeActive));
+  router.post("/admin/products/:id/details", noStore, A.requireAdmin, wrap(changeDetails));
 }
 
 module.exports = router;
