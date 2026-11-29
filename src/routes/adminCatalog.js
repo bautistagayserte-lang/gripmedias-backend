@@ -1,0 +1,342 @@
+/* =========================================================
+   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 y 2)
+   =========================================================
+   Rutas (TODAS exigen sesión de administrador válida):
+     GET  /admin/products                 listado de productos con precios y stock por variante
+     GET  /admin/products/:id             detalle de un producto + historial de cambios
+     POST /admin/products/:id/price       cambia precio y/o precio tachado ("Promo vigente")
+     POST /admin/products/:id/stock       cambia el stock de UNA variante (color o producto simple)
+     GET  /admin/catalog/history          últimos cambios del catálogo (todos los productos)
+
+   Alcance de esta etapa (lo demás queda explícitamente fuera):
+   - Solo se ESCRIBE: products.price, products.compare_price y variants.stock.
+     Nada más de products/variants/categories se modifica. No se crean ni se borran productos.
+   - Nunca se toca orders, order_items, payments ni los archivos de checkout/pagos/envíos.
+   - El stock se cambia con el MISMO bloqueo de fila que usa la compra (SELECT ... FOR UPDATE
+     sobre la variante): una compra simultánea y un cambio del panel se ordenan, no se pisan.
+     Además el panel manda el valor que vio ("from"): si en el medio hubo una venta, responde
+     409 en vez de pisar el stock con un número viejo.
+   - Cada cambio queda en admin_catalog_events (fecha, usuario, valor anterior y nuevo) y en
+     el registro de auditoría general.
+   Solo se registra si ADMIN_USER y ADMIN_PASSWORD_HASH están definidos. */
+"use strict";
+
+const express = require("express");
+const { pool } = require("../db/pool");
+const A = require("../admin/auth");
+
+const router = express.Router();
+
+// ---------- constantes ----------
+const MAX_PRICE = 99999999; // la columna es NUMERIC(12,2)
+const MAX_STOCK = 100000;
+const ID_RE = /^[a-z0-9][a-z0-9-]{0,99}$/; // ids de producto: slugs como 'remera-termica-calcio'
+const HISTORY_LIMIT = 50;
+
+// ---------- esquema (solo tabla NUEVA, idempotente) ----------
+const SCHEMA_SQL = [
+  `CREATE TABLE IF NOT EXISTS admin_catalog_events (
+     id            SERIAL PRIMARY KEY,
+     at            TIMESTAMPTZ NOT NULL,
+     actor         TEXT,
+     product_id    TEXT NOT NULL,
+     product_name  TEXT,
+     variant_id    INTEGER,
+     color         TEXT,
+     field         TEXT NOT NULL,
+     from_value    TEXT,
+     to_value      TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_catalog_events_product ON admin_catalog_events (product_id, at)`,
+];
+
+let schemaPromise = null;
+function ensureCatalogSchema() {
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      for (const sql of SCHEMA_SQL) await pool.query(sql);
+    })().catch((err) => {
+      schemaPromise = null;
+      throw err;
+    });
+  }
+  return schemaPromise;
+}
+
+// ---------- utilidades ----------
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function noStore(req, res, next) {
+  res.set("Cache-Control", "no-store");
+  res.set("X-Content-Type-Options", "nosniff");
+  next();
+}
+
+function num(v) {
+  return v === null || v === undefined ? null : Number(v);
+}
+
+function parseProductId(v) {
+  return typeof v === "string" && ID_RE.test(v) ? v : null;
+}
+
+/* Número de dinero válido: finito, con a lo sumo 2 decimales, entre 0 y MAX_PRICE.
+   Acepta número o texto numérico ("18000", "18000.5"); rechaza todo lo demás. */
+function parseMoney(v, label) {
+  let n;
+  if (typeof v === "number") n = v;
+  else if (typeof v === "string" && /^\d{1,9}([.,]\d{1,2})?$/.test(v.trim())) n = Number(v.trim().replace(",", "."));
+  else throw new HttpError(400, `${label}: ingresá un número válido.`);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_PRICE) throw new HttpError(400, `${label}: debe estar entre 0 y ${MAX_PRICE}.`);
+  if (Math.round(n * 100) / 100 !== n) throw new HttpError(400, `${label}: como máximo 2 decimales.`);
+  return n;
+}
+
+function parseStock(v, label) {
+  if (typeof v !== "number" || !Number.isInteger(v)) throw new HttpError(400, `${label}: ingresá un número entero.`);
+  if (v < 0 || v > MAX_STOCK) throw new HttpError(400, `${label}: debe estar entre 0 y ${MAX_STOCK}.`);
+  return v;
+}
+
+function money(n) {
+  return n === null || n === undefined ? null : String(n);
+}
+
+function shapeVariant(v) {
+  return { id: v.id, color: v.color, colorHex: v.color_hex, stock: Number(v.stock) };
+}
+
+function shapeProduct(p, variants) {
+  const vs = variants.map(shapeVariant);
+  return {
+    id: p.id,
+    name: p.name,
+    brand: p.brand,
+    category: p.category_name,
+    mode: p.mode,
+    price: num(p.price),
+    comparePrice: num(p.compare_price),
+    active: !!p.active,
+    stockTotal: vs.reduce((a, v) => a + v.stock, 0),
+    variants: vs,
+  };
+}
+
+function shapeEvent(e) {
+  return {
+    id: e.id,
+    at: e.at,
+    actor: e.actor,
+    productId: e.product_id,
+    productName: e.product_name,
+    variantId: e.variant_id,
+    color: e.color,
+    field: e.field,
+    from: e.from_value,
+    to: e.to_value,
+  };
+}
+
+const PRODUCT_COLS = `p.id, p.name, p.brand, p.mode, p.price, p.compare_price, p.active, c.name AS category_name`;
+
+// ---------- lecturas ----------
+async function listProducts(req, res) {
+  await ensureCatalogSchema();
+  const prods = (
+    await pool.query(
+      `SELECT ${PRODUCT_COLS}
+       FROM products p JOIN categories c ON c.id = p.category_id
+       ORDER BY c.sort_order, p.name`
+    )
+  ).rows;
+  const vars = (await pool.query(`SELECT id, product_id, color, color_hex, stock FROM variants ORDER BY id`)).rows;
+  const byProduct = {};
+  for (const v of vars) (byProduct[v.product_id] = byProduct[v.product_id] || []).push(v);
+  res.json({ products: prods.map((p) => shapeProduct(p, byProduct[p.id] || [])) });
+}
+
+async function loadProduct(id) {
+  const p = (
+    await pool.query(
+      `SELECT ${PRODUCT_COLS}
+       FROM products p JOIN categories c ON c.id = p.category_id
+       WHERE p.id = $1`,
+      [id]
+    )
+  ).rows[0];
+  if (!p) return null;
+  const vars = (await pool.query(`SELECT id, product_id, color, color_hex, stock FROM variants WHERE product_id = $1 ORDER BY id`, [id])).rows;
+  const hist = (
+    await pool.query(
+      `SELECT id, at, actor, product_id, product_name, variant_id, color, field, from_value, to_value
+       FROM admin_catalog_events WHERE product_id = $1 ORDER BY at DESC, id DESC LIMIT ${HISTORY_LIMIT}`,
+      [id]
+    )
+  ).rows;
+  return { ...shapeProduct(p, vars), history: hist.map(shapeEvent) };
+}
+
+async function getProduct(req, res) {
+  await ensureCatalogSchema();
+  const id = parseProductId(req.params.id);
+  if (!id) throw new HttpError(400, "Producto inválido");
+  const product = await loadProduct(id);
+  if (!product) throw new HttpError(404, "Producto no encontrado");
+  res.json({ product });
+}
+
+async function catalogHistory(req, res) {
+  await ensureCatalogSchema();
+  const rows = (
+    await pool.query(
+      `SELECT id, at, actor, product_id, product_name, variant_id, color, field, from_value, to_value
+       FROM admin_catalog_events ORDER BY at DESC, id DESC LIMIT ${HISTORY_LIMIT}`
+    )
+  ).rows;
+  res.json({ events: rows.map(shapeEvent) });
+}
+
+// ---------- escrituras ----------
+function addEvent(client, actor, product, variant, field, from, to) {
+  return client.query(
+    `INSERT INTO admin_catalog_events (at, actor, product_id, product_name, variant_id, color, field, from_value, to_value)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [
+      new Date(),
+      actor,
+      product.id,
+      String(product.name || "").slice(0, 200),
+      variant ? variant.id : null,
+      variant ? variant.color : null,
+      field,
+      from === null || from === undefined ? null : String(from),
+      to === null || to === undefined ? null : String(to),
+    ]
+  );
+}
+
+async function inTx(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    try { await client.query("ROLLBACK"); } catch (_) { /* nada */ }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function changePrice(req, res) {
+  await ensureCatalogSchema();
+  const id = parseProductId(req.params.id);
+  if (!id) throw new HttpError(400, "Producto inválido");
+  const body = req.body || {};
+  const hasPrice = body.price !== undefined;
+  const hasCompare = body.comparePrice !== undefined;
+  if (!hasPrice && !hasCompare) throw new HttpError(400, "No hay nada para guardar.");
+  if (!body.from || typeof body.from !== "object") throw new HttpError(400, "Falta el valor anterior (recargá el producto).");
+
+  const newPrice = hasPrice ? parseMoney(body.price, "Precio") : undefined;
+  if (hasPrice && newPrice <= 0) throw new HttpError(400, "Precio: debe ser mayor a 0.");
+  // comparePrice: null o "" = quitar la promo
+  let newCompare;
+  if (hasCompare) {
+    newCompare = body.comparePrice === null || body.comparePrice === "" ? null : parseMoney(body.comparePrice, "Precio tachado");
+  }
+  const fromPrice = body.from.price === undefined ? undefined : parseMoney(body.from.price, "Precio anterior");
+  const fromCompare =
+    body.from.comparePrice === undefined ? undefined : body.from.comparePrice === null ? null : parseMoney(body.from.comparePrice, "Precio tachado anterior");
+
+  const info = await inTx(async (client) => {
+    const p = (await client.query(`SELECT id, name, price, compare_price FROM products WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+    if (!p) throw new HttpError(404, "Producto no encontrado");
+    const curPrice = Number(p.price);
+    const curCompare = num(p.compare_price);
+
+    if (fromPrice !== undefined && fromPrice !== curPrice) throw new HttpError(409, "El precio cambió mientras editabas. Recargá el producto y volvé a intentar.");
+    if (fromCompare !== undefined && fromCompare !== curCompare) throw new HttpError(409, "El precio tachado cambió mientras editabas. Recargá el producto y volvé a intentar.");
+
+    const finalPrice = hasPrice ? newPrice : curPrice;
+    const finalCompare = hasCompare ? newCompare : curCompare;
+    if (finalCompare !== null && finalCompare <= finalPrice) {
+      throw new HttpError(400, "El precio tachado tiene que ser mayor que el precio de venta. Si no hay promo, dejalo vacío.");
+    }
+
+    const changed = [];
+    if (finalPrice !== curPrice) {
+      await client.query(`UPDATE products SET price = $1 WHERE id = $2`, [finalPrice, id]);
+      await addEvent(client, req.admin.username, p, null, "precio", money(curPrice), money(finalPrice));
+      changed.push("precio");
+    }
+    if (finalCompare !== curCompare) {
+      await client.query(`UPDATE products SET compare_price = $1 WHERE id = $2`, [finalCompare, id]);
+      await addEvent(client, req.admin.username, p, null, "precio_tachado", money(curCompare), money(finalCompare));
+      changed.push("precio_tachado");
+    }
+    return { productId: id, changed, price: [curPrice, finalPrice], comparePrice: [curCompare, finalCompare] };
+  });
+
+  if (info.changed.length) await A.audit(req.admin.username, "catalogo_precio", req.admin.ip, info);
+  res.json({ product: await loadProduct(id), changed: info.changed });
+}
+
+async function changeStock(req, res) {
+  await ensureCatalogSchema();
+  const id = parseProductId(req.params.id);
+  if (!id) throw new HttpError(400, "Producto inválido");
+  const body = req.body || {};
+  if (!Number.isInteger(body.variantId) || body.variantId < 1) throw new HttpError(400, "Variante inválida.");
+  const from = parseStock(body.from, "Stock anterior");
+  const to = parseStock(body.to, "Stock nuevo");
+
+  const info = await inTx(async (client) => {
+    const p = (await client.query(`SELECT id, name FROM products WHERE id = $1`, [id])).rows[0];
+    if (!p) throw new HttpError(404, "Producto no encontrado");
+    // Mismo bloqueo que usa la compra (orders.js): fila de la variante FOR UPDATE.
+    const v = (await client.query(`SELECT id, color, stock FROM variants WHERE id = $1 AND product_id = $2 FOR UPDATE`, [body.variantId, id])).rows[0];
+    if (!v) throw new HttpError(404, "La variante no pertenece a este producto.");
+    const cur = Number(v.stock);
+    if (cur !== from) {
+      throw new HttpError(409, `El stock cambió mientras editabas (ahora hay ${cur}). Revisá el número y volvé a guardarlo.`);
+    }
+    if (to === cur) return { productId: id, changed: false };
+    await client.query(`UPDATE variants SET stock = $1 WHERE id = $2`, [to, v.id]);
+    await addEvent(client, req.admin.username, p, v, "stock", cur, to);
+    return { productId: id, variantId: v.id, color: v.color, stock: [cur, to], changed: true };
+  });
+
+  if (info.changed) await A.audit(req.admin.username, "catalogo_stock", req.admin.ip, info);
+  res.json({ product: await loadProduct(id), changed: info.changed });
+}
+
+// ---------- envoltorio de errores ----------
+function wrap(fn) {
+  return async (req, res) => {
+    try {
+      await fn(req, res);
+    } catch (err) {
+      if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+      console.error("[admin/catalog]", err.message); // sin datos de clientes
+      res.status(503).json({ error: "No se pudo completar la operación. Probá de nuevo." });
+    }
+  };
+}
+
+if (A.getConfig().enabled) {
+  router.get("/admin/products", noStore, A.requireAdmin, wrap(listProducts));
+  router.get("/admin/catalog/history", noStore, A.requireAdmin, wrap(catalogHistory));
+  router.get("/admin/products/:id", noStore, A.requireAdmin, wrap(getProduct));
+  router.post("/admin/products/:id/price", noStore, A.requireAdmin, wrap(changePrice));
+  router.post("/admin/products/:id/stock", noStore, A.requireAdmin, wrap(changeStock));
+}
+
+module.exports = router;
