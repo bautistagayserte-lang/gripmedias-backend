@@ -1,0 +1,306 @@
+{
+ "fuente": "index.html del repo gripmedias (commit actual)",
+ "products": [
+  {
+   "id": "remera-termica-calcio",
+   "category": "Remeras térmicas",
+   "brand": "Calcio",
+   "name": "Remera térmica Calcio",
+   "description": "Remera térmica Calcio, ideal para entrenar en temporada fría. Seleccioná color y talle.",
+   "mode": "color-size-pending",
+   "price": 18000,
+   "comparePrice": 20000,
+   "colors": [
+    {
+     "name": "Negro",
+     "stock": 3
+    },
+    {
+     "name": "Blanco",
+     "stock": 4
+    }
+   ]
+  },
+  {
+   "id": "calza-corta-calcio",
+   "category": "Calzas cortas",
+   "brand": "Calcio",
+   "name": "Calza corta Calcio",
+   "description": "Calza corta Calcio, calce cómodo para entrenamiento. Seleccioná color y talle.",
+   "mode": "color-size-pending",
+   "price": 20000,
+   "comparePrice": null,
+   "colors": [
+    {
+     "name": "Blanco",
+     "stock": 2
+    },
+    {
+     "name": "Negro",
+     "stock": 2
+    }
+   ]
+  },
+  {
+   "id": "calza-larga",
+   "category": "Calzas largas",
+   "brand": null,
+   "name": "Calza larga",
+   "description": "Calza larga, cobertura completa para entrenar todo el año. Seleccioná talle.",
+   "mode": "color-size-pending",
+   "price": 22500,
+   "comparePrice": null,
+   "colors": [
+    {
+     "name": "Negro",
+     "stock": 2
+    }
+   ]
+  },
+  {
+   "id": "medias-classic",
+   "category": "Medias antideslizantes",
+   "brand": "Calcio",
+   "name": "Calcio Classic",
+   "description": "Medias antideslizantes Calcio Classic.",
+   "mode": "color-only",
+   "price": 6000,
+   "comparePrice": null,
+   "colors": [
+    {
+     "name": "Blanco",
+     "stock": 11
+    },
+    {
+     "name": "Negro",
+     "stock": 12
+    }
+   ]
+  },
+  {
+   "id": "medias-pro",
+   "category": "Medias antideslizantes",
+   "brand": "Calcio",
+   "name": "Calcio Pro",
+   "description": "Medias antideslizantes Calcio Pro.",
+   "mode": "color-only",
+   "price": 8500,
+   "comparePrice": null,
+   "colors": [
+    {
+     "name": "Blanco",
+     "stock": 2
+    },
+    {
+     "name": "Negro",
+     "stock": 13
+    }
+   ]
+  },
+  {
+   "id": "medias-elite",
+   "category": "Medias antideslizantes",
+   "brand": "Calcio",
+   "name": "Calcio Elite",
+   "description": "Medias antideslizantes Calcio Elite.",
+   "mode": "color-only",
+   "price": 8500,
+   "comparePrice": null,
+   "colors": [
+    {
+     "name": "Blanco",
+     "stock": 10
+    }
+   ]
+  },
+  {
+   "id": "pantorrilleras-calcio",
+   "category": "Pantorrilleras",
+   "brand": "Calcio",
+   "name": "Pantorrilleras Calcio",
+   "description": "Pantorrilleras Calcio, talle único adulto. Precio por par.",
+   "mode": "color-qty",
+   "price": 6500,
+   "comparePrice": null,
+   "colors": [
+    {
+     "name": "Negro",
+     "stock": 4
+    },
+    {
+     "name": "Celeste",
+     "stock": 2
+    },
+    {
+     "name": "Blanco",
+     "stock": 3
+    }
+   ]
+  },
+  {
+   "id": "mochila-vutto-calcio",
+   "category": "Mochilas de cuero",
+   "brand": null,
+   "name": "Vutto Calcio",
+   "description": "Mochila de cuero GRIP SPORTS, modelo Vutto Calcio.",
+   "mode": "simple-qty",
+   "price": 45000,
+   "comparePrice": null,
+   "stock": 2
+  },
+  {
+   "id": "mochila-urbana-calcio",
+   "category": "Mochilas de cuero",
+   "brand": null,
+   "name": "Urbana Calcio",
+   "description": "Mochila de cuero GRIP SPORTS, modelo Urbana Calcio.",
+   "mode": "simple-qty",
+   "price": 45000,
+   "comparePrice": null,
+   "stock": 2
+  },
+  {
+   "id": "mochila-xl",
+   "category": "Mochilas de cuero",
+   "brand": null,
+   "name": "XL",
+   "description": "Mochila de cuero GRIP SPORTS, modelo XL.",
+   "mode": "simple-qty",
+   "price": 45000,
+   "comparePrice": null,
+   "stock": 1
+  },
+  {
+   "id": "mochila-line",
+   "category": "Mochilas de cuero",
+   "brand": null,
+   "name": "Line",
+   "description": "Mochila de cuero GRIP SPORTS, modelo Line.",
+   "mode": "simple-qty",
+   "price": 45000,
+   "comparePrice": null,
+   "stock": 2
+  },
+  {
+   "id": "mochila-city-total-black",
+   "category": "Mochilas de cuero",
+   "brand": null,
+   "name": "City Total Black",
+   "description": "Mochila de cuero GRIP SPORTS, modelo City Total Black.",
+   "mode": "simple-qty",
+   "price": 45000,
+   "comparePrice": null,
+   "stock": 2
+  },
+  {
+   "id": "neceser-drigo-vutto",
+   "category": "Neceseres",
+   "brand": null,
+   "name": "Drigo Vutto",
+   "description": "Neceser GRIP SPORTS, modelo Drigo Vutto.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": true
+  },
+  {
+   "id": "neceser-bomber-con-gajos",
+   "category": "Neceseres",
+   "brand": null,
+   "name": "Bomber con Gajos",
+   "description": "Neceser GRIP SPORTS, modelo Bomber con Gajos.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": false
+  },
+  {
+   "id": "neceser-bomber-borde-blanco",
+   "category": "Neceseres",
+   "brand": null,
+   "name": "Bomber Borde Blanco",
+   "description": "Neceser GRIP SPORTS, modelo Bomber Borde Blanco.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": false
+  },
+  {
+   "id": "neceser-jack-city-negro",
+   "category": "Neceseres",
+   "brand": null,
+   "name": "Jack City Negro",
+   "description": "Neceser GRIP SPORTS, modelo Jack City Negro.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": true
+  },
+  {
+   "id": "neceser-zr3",
+   "category": "Neceseres",
+   "brand": null,
+   "name": "ZR3",
+   "description": "Neceser GRIP SPORTS, modelo ZR3.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": false
+  },
+  {
+   "id": "sobre-urbano",
+   "category": "Sobres",
+   "brand": null,
+   "name": "Urbano",
+   "description": "Sobre GRIP SPORTS, modelo Urbano.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": false
+  },
+  {
+   "id": "sobre-city-blanco",
+   "category": "Sobres",
+   "brand": null,
+   "name": "City Blanco",
+   "description": "Sobre GRIP SPORTS, modelo City Blanco.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": true
+  },
+  {
+   "id": "sobre-xl",
+   "category": "Sobres",
+   "brand": null,
+   "name": "XL",
+   "description": "Sobre GRIP SPORTS, modelo XL.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": false
+  },
+  {
+   "id": "sobre-calcio",
+   "category": "Sobres",
+   "brand": null,
+   "name": "Calcio",
+   "description": "Sobre GRIP SPORTS, modelo Calcio.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": true
+  },
+  {
+   "id": "sobre-camuflado",
+   "category": "Sobres",
+   "brand": null,
+   "name": "Camuflado",
+   "description": "Sobre GRIP SPORTS, modelo Camuflado.",
+   "mode": "simple-status",
+   "price": 25000,
+   "comparePrice": null,
+   "available": true
+  }
+ ]
+}
