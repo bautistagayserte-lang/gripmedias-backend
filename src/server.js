@@ -61,6 +61,9 @@ app.use(require("./routes/adminAuth"));
 // Administración de pedidos (Etapa 2): requiere sesión de administrador en cada ruta.
 app.use(require("./routes/adminOrders"));
 
+// Administración del catálogo (Etapa 3: precios, precio tachado y stock): requiere sesión de administrador.
+app.use(require("./routes/adminCatalog"));
+
 // 404
 app.use((req, res) => {
   res.status(404).json({ error: "Ruta no encontrada" });
