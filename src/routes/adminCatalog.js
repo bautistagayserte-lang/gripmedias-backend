@@ -1,5 +1,5 @@
 /* =========================================================
-   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 a 4)
+   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 a 5)
    =========================================================
    Rutas (TODAS exigen sesión de administrador válida):
      GET  /admin/products                 listado de productos con precios y stock por variante
@@ -8,12 +8,15 @@
      POST /admin/products/:id/stock       cambia el stock de UNA variante (color o producto simple)
      POST /admin/products/:id/active      activa o desactiva un producto (visible / oculto en la tienda)
      POST /admin/products/:id/details     cambia nombre, descripción, marca y/o categoría
+     POST /admin/products                 CREA un producto nuevo con sus variantes y stock inicial
      GET  /admin/catalog/history          últimos cambios del catálogo (todos los productos)
 
    Alcance de esta etapa (lo demás queda explícitamente fuera):
    - Solo se ESCRIBE: products.price, products.compare_price, products.active, products.name,
      products.description, products.brand, products.category_id y variants.stock.
      La categoría se ELIGE entre las que ya existen (no se crean ni se renombran categorías).
+   - La creación (paso 5) hace INSERT en products y variants, en UNA transacción (o se crea todo
+     o no se crea nada). Nunca modifica ni borra filas existentes.
      Nada más de products/variants/categories se modifica. No se crean ni se borran productos.
    - Desactivar NO borra nada: el producto, sus variantes, su stock y sus pedidos quedan intactos.
      Un producto inactivo no se lista en la API pública y orders.js (sin modificar) rechaza
@@ -42,6 +45,15 @@ const HISTORY_LIMIT = 50;
 const NAME_MAX = 100;
 const BRAND_MAX = 60;
 const DESC_MAX = 500;
+const MODES = ["color-size-pending", "color-only", "color-qty", "simple-qty", "simple-status"];
+const COLOR_MODES = ["color-size-pending", "color-only", "color-qty"];
+const MAX_COLORS = 12;
+const MAX_SIZES = 10;
+const COLOR_NAME_MAX = 30;
+const SIZE_MAX = 10;
+const TALLE_MAX = 30;
+const HEX_RE = /^#[0-9a-fA-F]{6}$/;
+const SIZE_RE = /^[A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ][A-Za-z0-9ÁÉÍÓÚÜÑáéíóúüñ./ -]{0,9}$/;
 
 // ---------- esquema (solo tabla NUEVA, idempotente) ----------
 const SCHEMA_SQL = [
@@ -129,6 +141,17 @@ function cleanText(v, label, { max, required, noQuotes }) {
   if (t.length > max) throw new HttpError(400, `${label}: máximo ${max} caracteres (tiene ${t.length}).`);
   return t;
 }
+/* Código (id) del producto a partir del nombre: minúsculas, sin tildes, solo a-z 0-9 y guiones. */
+function slugify(name) {
+  return String(name)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60)
+    .replace(/-+$/g, "");
+}
 const norm = (v) => (v === null || v === undefined ? "" : String(v));
 
 function money(n) {
@@ -175,6 +198,7 @@ const PRODUCT_COLS = `p.id, p.name, p.brand, p.description, p.category_id, p.mod
 // ---------- lecturas ----------
 async function listProducts(req, res) {
   await ensureCatalogSchema();
+  const categories = (await pool.query(`SELECT id, name FROM categories ORDER BY sort_order, id`)).rows;
   const prods = (
     await pool.query(
       `SELECT ${PRODUCT_COLS}
@@ -185,7 +209,10 @@ async function listProducts(req, res) {
   const vars = (await pool.query(`SELECT id, product_id, color, color_hex, stock FROM variants ORDER BY id`)).rows;
   const byProduct = {};
   for (const v of vars) (byProduct[v.product_id] = byProduct[v.product_id] || []).push(v);
-  res.json({ products: prods.map((p) => shapeProduct(p, byProduct[p.id] || [])) });
+  res.json({
+    products: prods.map((p) => shapeProduct(p, byProduct[p.id] || [])),
+    categories: categories.map((c) => ({ id: c.id, name: c.name })),
+  });
 }
 
 async function loadProduct(id) {
@@ -453,6 +480,104 @@ async function changeDetails(req, res) {
   res.json({ product: await loadProduct(id), changed: info.changed });
 }
 
+async function createProduct(req, res) {
+  await ensureCatalogSchema();
+  const b = req.body || {};
+  if (typeof b !== "object" || Array.isArray(b)) throw new HttpError(400, "Datos inválidos.");
+
+  const name = cleanText(b.name, "Nombre", { max: NAME_MAX, required: true, noQuotes: true });
+  const brand = b.brand === undefined || b.brand === null ? "" : cleanText(b.brand, "Marca", { max: BRAND_MAX, required: false, noQuotes: true });
+  const description = b.description === undefined || b.description === null ? "" : cleanText(b.description, "Descripción", { max: DESC_MAX, required: false, noQuotes: false });
+  if (!Number.isInteger(b.categoryId) || b.categoryId < 1) throw new HttpError(400, "Elegí una categoría.");
+  if (!MODES.includes(b.mode)) throw new HttpError(400, "Elegí el tipo de producto.");
+  const price = parseMoney(b.price, "Precio");
+  if (price <= 0) throw new HttpError(400, "Precio: debe ser mayor a 0.");
+  let comparePrice = null;
+  if (b.comparePrice !== undefined && b.comparePrice !== null && b.comparePrice !== "") {
+    comparePrice = parseMoney(b.comparePrice, "Precio anterior");
+    if (comparePrice <= price) throw new HttpError(400, "El precio anterior tiene que ser mayor que el precio de venta. Si no hay promo, dejalo vacío.");
+  }
+  if (b.active !== undefined && typeof b.active !== "boolean") throw new HttpError(400, "Estado inválido.");
+  const active = b.active === true;
+
+  const slug = slugify(name);
+  if (!slug || !ID_RE.test(slug)) throw new HttpError(400, "Nombre: tiene que incluir letras o números.");
+
+  // Variantes según el modo (misma estructura que ya usa la tienda y orders.js).
+  const variants = [];
+  let sizes = null;
+  let talle = null;
+  if (COLOR_MODES.includes(b.mode)) {
+    if (!Array.isArray(b.colors) || b.colors.length < 1) throw new HttpError(400, "Cargá al menos un color con su stock.");
+    if (b.colors.length > MAX_COLORS) throw new HttpError(400, `Como máximo ${MAX_COLORS} colores.`);
+    const seen = new Set();
+    b.colors.forEach((c, i) => {
+      if (!c || typeof c !== "object" || Array.isArray(c)) throw new HttpError(400, `Color ${i + 1}: datos inválidos.`);
+      const cname = cleanText(c.name, `Color ${i + 1}: nombre`, { max: COLOR_NAME_MAX, required: true, noQuotes: true });
+      if (typeof c.hex !== "string" || !HEX_RE.test(c.hex)) throw new HttpError(400, `Color “${cname}”: elegí un color válido.`);
+      const key = cname.toLowerCase();
+      if (seen.has(key)) throw new HttpError(400, `El color “${cname}” está repetido.`);
+      seen.add(key);
+      variants.push({ color: cname, hex: c.hex.toUpperCase(), stock: parseStock(c.stock, `Stock de “${cname}”`) });
+    });
+    if (b.mode === "color-size-pending") {
+      if (!Array.isArray(b.sizes) || b.sizes.length < 1) throw new HttpError(400, "Cargá al menos un talle.");
+      if (b.sizes.length > MAX_SIZES) throw new HttpError(400, `Como máximo ${MAX_SIZES} talles.`);
+      sizes = [];
+      for (const sz of b.sizes) {
+        if (typeof sz !== "string") throw new HttpError(400, "Talle inválido.");
+        const t = sz.trim().replace(/ {2,}/g, " ");
+        if (!SIZE_RE.test(t) || t.length > SIZE_MAX) throw new HttpError(400, `Talle “${t.slice(0, 15)}” inválido (hasta ${SIZE_MAX} caracteres: letras, números, . / -).`);
+        if (sizes.some((x) => x.toLowerCase() === t.toLowerCase())) throw new HttpError(400, `El talle “${t}” está repetido.`);
+        sizes.push(t);
+      }
+    }
+    if (b.mode === "color-qty") {
+      talle = cleanText(b.talle, "Talle único", { max: TALLE_MAX, required: true, noQuotes: true });
+    }
+  } else {
+    // Producto único: se carga la cantidad REAL (0 = sin stock, más de 0 = disponible), en ambos modos.
+    const st = parseStock(b.stock, "Stock");
+    variants.push({ color: null, hex: null, stock: st });
+  }
+
+  const info = await inTx(async (client) => {
+    const cat = (await client.query(`SELECT id, name FROM categories WHERE id = $1`, [b.categoryId])).rows[0];
+    if (!cat) throw new HttpError(400, "La categoría elegida no existe.");
+
+    // Duplicados: mismo código o mismo nombre (sin importar mayúsculas ni tildes).
+    const existing = (await client.query(`SELECT id, name FROM products`)).rows;
+    if (existing.some((r) => r.id === slug || slugify(r.name) === slug)) {
+      throw new HttpError(409, "Ya existe un producto con ese nombre. Usá un nombre distinto.");
+    }
+
+    try {
+      await client.query(
+        `INSERT INTO products (id, category_id, brand, name, description, mode, price, compare_price, talle_unico, sizes, size_stock_pending, active)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+        [slug, cat.id, brand === "" ? null : brand, name, description === "" ? null : description, b.mode, price, comparePrice, talle, sizes, b.mode === "color-size-pending", active]
+      );
+    } catch (err) {
+      if (err && (err.code === "23505" || /UNIQUE|duplicate/i.test(err.message || ""))) throw new HttpError(409, "Ya existe un producto con ese nombre. Usá un nombre distinto.");
+      throw err;
+    }
+    const prod = { id: slug, name };
+    const created = [];
+    for (const v of variants) {
+      await client.query(`INSERT INTO variants (product_id, color, color_hex, stock) VALUES ($1,$2,$3,$4)`, [slug, v.color, v.hex, v.stock]);
+    }
+    await addEvent(client, req.admin.username, prod, null, "creado", null, `${active ? "Activo" : "Inactivo"} · ${b.mode} · ${cat.name}`);
+    for (const v of variants) {
+      await addEvent(client, req.admin.username, prod, { id: null, color: v.color }, "stock", null, v.stock);
+      created.push(v.color);
+    }
+    return { productId: slug, mode: b.mode, category: cat.name, active, variants: variants.length };
+  });
+
+  await A.audit(req.admin.username, "catalogo_crear", req.admin.ip, info); // sin textos libres
+  res.status(201).json({ product: await loadProduct(info.productId), created: true });
+}
+
 // ---------- envoltorio de errores ----------
 function wrap(fn) {
   return async (req, res) => {
@@ -474,6 +599,7 @@ if (A.getConfig().enabled) {
   router.post("/admin/products/:id/stock", noStore, A.requireAdmin, wrap(changeStock));
   router.post("/admin/products/:id/active", noStore, A.requireAdmin, wrap(changeActive));
   router.post("/admin/products/:id/details", noStore, A.requireAdmin, wrap(changeDetails));
+  router.post("/admin/products", noStore, A.requireAdmin, wrap(createProduct));
 }
 
 module.exports = router;
