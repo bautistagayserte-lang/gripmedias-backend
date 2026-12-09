@@ -1,5 +1,5 @@
 /* =========================================================
-   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 a 5)
+   GRIP SPORTS — administración del catálogo (Etapa 3, pasos 1 a 6)
    =========================================================
    Rutas (TODAS exigen sesión de administrador válida):
      GET  /admin/products                 listado de productos con precios y stock por variante
@@ -10,6 +10,7 @@
      POST /admin/products/:id/details     cambia nombre, descripción, marca y/o categoría
      POST /admin/products                 CREA un producto nuevo con sus variantes y stock inicial
      GET  /admin/catalog/history          últimos cambios del catálogo (todos los productos)
+     (paso 6: eliminar, fotos, stock por talle y variantes → ver adminCatalogExtra.js)
 
    Alcance de esta etapa (lo demás queda explícitamente fuera):
    - Solo se ESCRIBE: products.price, products.compare_price, products.active, products.name,
@@ -34,6 +35,7 @@
 const express = require("express");
 const { pool } = require("../db/pool");
 const A = require("../admin/auth");
+const Extra = require("./adminCatalogExtra");
 
 const router = express.Router();
 
@@ -70,6 +72,26 @@ const SCHEMA_SQL = [
      to_value      TEXT
    )`,
   `CREATE INDEX IF NOT EXISTS idx_admin_catalog_events_product ON admin_catalog_events (product_id, at)`,
+  // Paso 6 (misma definición que db/migrations/002_catalogo_completo.sql; solo CREATE, nunca toca datos)
+  `CREATE TABLE IF NOT EXISTS variant_sizes (
+     id          SERIAL PRIMARY KEY,
+     variant_id  INTEGER NOT NULL REFERENCES variants(id) ON DELETE CASCADE,
+     size        TEXT NOT NULL,
+     stock       INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
+     sort_order  INTEGER NOT NULL DEFAULT 0,
+     UNIQUE (variant_id, size)
+   )`,
+  `CREATE TABLE IF NOT EXISTS product_images (
+     id          SERIAL PRIMARY KEY,
+     product_id  TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+     public_id   TEXT NOT NULL UNIQUE,
+     url         TEXT NOT NULL,
+     color       TEXT,
+     position    INTEGER NOT NULL DEFAULT 0,
+     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_product_images_product ON product_images (product_id, position)`,
+  `CREATE INDEX IF NOT EXISTS idx_variant_sizes_variant ON variant_sizes (variant_id)`,
 ];
 
 let schemaPromise = null;
@@ -234,8 +256,14 @@ async function loadProduct(id) {
     )
   ).rows;
   const cats = (await pool.query(`SELECT id, name FROM categories ORDER BY sort_order, id`)).rows;
+  const extra = await Extra.loadExtras(pool, id);
+  const shaped = shapeProduct(p, vars);
+  shaped.variants = shaped.variants.map((v) => ({ ...v, sizeStock: extra.sizeStock ? extra.sizeStock[v.id] || null : null, orders: extra.sold ? extra.sold[v.id] || 0 : 0 }));
+  delete extra.sizeStock;
+  delete extra.sold;
   return {
-    ...shapeProduct(p, vars),
+    ...shaped,
+    ...extra,
     description: p.description === null ? "" : p.description,
     categoryId: p.category_id,
     categories: cats.map((c) => ({ id: c.id, name: c.name })),
@@ -366,6 +394,8 @@ async function changeStock(req, res) {
     // Mismo bloqueo que usa la compra (orders.js): fila de la variante FOR UPDATE.
     const v = (await client.query(`SELECT id, color, stock FROM variants WHERE id = $1 AND product_id = $2 FOR UPDATE`, [body.variantId, id])).rows[0];
     if (!v) throw new HttpError(404, "La variante no pertenece a este producto.");
+    const tracked = Number((await client.query(`SELECT COUNT(*) AS n FROM variant_sizes WHERE variant_id = $1`, [v.id])).rows[0].n);
+    if (tracked > 0) throw new HttpError(409, "Este color usa stock por talle: cambialo desde “Stock por talle”.");
     const cur = Number(v.stock);
     if (cur !== from) {
       throw new HttpError(409, `El stock cambió mientras editabas (ahora hay ${cur}). Revisá el número y volvé a guardarlo.`);
@@ -600,6 +630,10 @@ if (A.getConfig().enabled) {
   router.post("/admin/products/:id/active", noStore, A.requireAdmin, wrap(changeActive));
   router.post("/admin/products/:id/details", noStore, A.requireAdmin, wrap(changeDetails));
   router.post("/admin/products", noStore, A.requireAdmin, wrap(createProduct));
+  Extra.register(router, {
+    pool, A, HttpError, cleanText, parseStock, parseProductId, inTx, addEvent, loadProduct, ensureCatalogSchema, wrap, noStore,
+    HEX_RE, SIZE_RE, COLOR_NAME_MAX, MAX_COLORS, MAX_SIZES, SIZE_MAX, TALLE_MAX,
+  });
 }
 
 module.exports = router;
