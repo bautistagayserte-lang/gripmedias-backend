@@ -109,6 +109,26 @@ async function lockVariantForItem(client, item) {
   return row;
 }
 
+/* Stock por talle (Etapa 3, paso 6). Solo actúa si el color tiene filas en variant_sizes (las carga
+   el panel); para cualquier otro producto devuelve null y la compra sigue EXACTAMENTE como antes.
+   variants.stock se mantiene como la suma de los talles, así que el chequeo y el descuento de
+   siempre siguen valiendo; esto agrega el chequeo y el descuento del talle elegido.
+   Orden de bloqueo: primero la variante (arriba), después sus talles — el mismo que usa el panel. */
+async function lockSizeForItem(client, variant, item, hasTable) {
+  if (!hasTable) return null;
+  const rows = (await client.query(`SELECT id, size, stock FROM variant_sizes WHERE variant_id = $1 FOR UPDATE`, [variant.variant_id])).rows;
+  if (rows.length === 0) return null;
+  const wanted = typeof item.size === "string" ? item.size : "";
+  const row = rows.find((r) => r.size === wanted);
+  if (!row) {
+    throw new OrderError(400, `Elegí un talle disponible de "${variant.product_name}"${item.color ? " (" + item.color + ")" : ""}`, {
+      productId: item.productId,
+      color: item.color || null,
+    });
+  }
+  return row;
+}
+
 // POST /orders
 router.post("/orders", async (req, res) => {
   let client;
@@ -127,6 +147,7 @@ router.post("/orders", async (req, res) => {
 
     const resolvedItems = [];
     let subtotal = 0;
+    const hasSizeTable = !!(await client.query(`SELECT to_regclass('variant_sizes') IS NOT NULL AS ok`)).rows[0].ok;
 
     for (const item of items) {
       const variant = await lockVariantForItem(client, item);
@@ -139,9 +160,19 @@ router.post("/orders", async (req, res) => {
         );
       }
 
+      const sizeRow = await lockSizeForItem(client, variant, item, hasSizeTable);
+      if (sizeRow && Number(sizeRow.stock) < item.qty) {
+        throw new OrderError(
+          409,
+          `Sin stock suficiente de "${variant.product_name}"${item.color ? " (" + item.color + ")" : ""} talle ${sizeRow.size}. Quedan ${sizeRow.stock}.`,
+          { productId: item.productId, color: item.color || null, size: sizeRow.size, available: Number(sizeRow.stock) }
+        );
+      }
+
       // Descuento atómico: la fila ya está bloqueada por el FOR UPDATE de arriba,
       // así que este UPDATE es seguro incluso con pedidos concurrentes.
       await client.query(`UPDATE variants SET stock = stock - $1 WHERE id = $2`, [item.qty, variant.variant_id]);
+      if (sizeRow) await client.query(`UPDATE variant_sizes SET stock = stock - $1 WHERE id = $2`, [item.qty, sizeRow.id]);
 
       const unitPrice = Number(variant.price); // precio SIEMPRE desde la DB, nunca el que mande el navegador
       const lineTotal = unitPrice * item.qty;
@@ -152,7 +183,7 @@ router.post("/orders", async (req, res) => {
         variantId: variant.variant_id,
         productName: variant.product_name,
         color: item.color || null,
-        size: item.size || null, // informativo: el talle todavía no se controla como stock
+        size: item.size || null, // se descuenta del talle si el color usa stock por talle (ver lockSizeForItem)
         unitPrice,
         quantity: item.qty,
         lineTotal,
