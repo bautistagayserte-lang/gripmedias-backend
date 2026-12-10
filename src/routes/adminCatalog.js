@@ -608,6 +608,37 @@ async function createProduct(req, res) {
   res.status(201).json({ product: await loadProduct(info.productId), created: true });
 }
 
+// ---------- categorías nuevas (solo crear; no se renombran ni se borran) ----------
+const CAT_NAME_MAX = 40;
+const CAT_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} .,()\/+-]*$/u; // sin < > & comillas: el nombre se usa en la tienda
+const catKey = (v) => String(v).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+
+async function createCategory(req, res) {
+  await ensureCatalogSchema();
+  const b = req.body || {};
+  const name = cleanText(b.name, "Nombre de la categoría", { max: CAT_NAME_MAX, required: true, noQuotes: true });
+  if (name.length < 2 || !CAT_NAME_RE.test(name)) {
+    throw new HttpError(400, "Nombre de la categoría: usá letras, números y espacios (también . , ( ) / + -), mínimo 2 caracteres.");
+  }
+  const dupMsg = "Ya existe una categoría con ese nombre (sin importar mayúsculas, tildes o espacios).";
+  const info = await inTx(async (client) => {
+    const rows = (await client.query(`SELECT id, name, sort_order FROM categories`)).rows;
+    const key = catKey(name);
+    if (rows.some((r) => catKey(r.name) === key)) throw new HttpError(409, dupMsg);
+    const next = rows.reduce((m, r) => Math.max(m, Number(r.sort_order) || 0), -1) + 1;
+    try {
+      const ins = await client.query(`INSERT INTO categories (name, sort_order) VALUES ($1, $2) RETURNING id`, [name, next]);
+      return { categoryId: ins.rows[0].id };
+    } catch (err) {
+      if (err && (err.code === "23505" || /UNIQUE|duplicate/i.test(err.message || ""))) throw new HttpError(409, dupMsg);
+      throw err;
+    }
+  });
+  await A.audit(req.admin.username, "catalogo_categoria_crear", req.admin.ip, info); // sin textos libres
+  const categories = (await pool.query(`SELECT id, name FROM categories ORDER BY sort_order, id`)).rows.map((c) => ({ id: c.id, name: c.name }));
+  res.status(201).json({ category: { id: info.categoryId, name }, categories });
+}
+
 // ---------- envoltorio de errores ----------
 function wrap(fn) {
   return async (req, res) => {
@@ -630,6 +661,7 @@ if (A.getConfig().enabled) {
   router.post("/admin/products/:id/active", noStore, A.requireAdmin, wrap(changeActive));
   router.post("/admin/products/:id/details", noStore, A.requireAdmin, wrap(changeDetails));
   router.post("/admin/products", noStore, A.requireAdmin, wrap(createProduct));
+  router.post("/admin/categories", noStore, A.requireAdmin, wrap(createCategory));
   Extra.register(router, {
     pool, A, HttpError, cleanText, parseStock, parseProductId, inTx, addEvent, loadProduct, ensureCatalogSchema, wrap, noStore,
     HEX_RE, SIZE_RE, COLOR_NAME_MAX, MAX_COLORS, MAX_SIZES, SIZE_MAX, TALLE_MAX,
