@@ -64,6 +64,10 @@ app.use(require("./routes/adminOrders"));
 // Administración del catálogo (Etapa 3: precios, precio tachado y stock): requiere sesión de administrador.
 app.use(require("./routes/adminCatalog"));
 
+// Actualización integral: ofertas programadas, cupones, estadísticas, notificaciones y carritos
+// (rutas públicas de cupón/carrito + rutas de administración con sesión). Solo usa tablas nuevas.
+app.use(require("./routes/growth"));
+
 // 404
 app.use((req, res) => {
   res.status(404).json({ error: "Ruta no encontrada" });

@@ -1,6 +1,7 @@
 const express = require("express");
 const crypto = require("crypto");
 const { pool } = require("../db/pool");
+const Pricing = require("../lib/pricing"); // ofertas programadas y cupones (precio efectivo)
 
 const router = express.Router();
 
@@ -174,7 +175,10 @@ router.post("/orders", async (req, res) => {
       await client.query(`UPDATE variants SET stock = stock - $1 WHERE id = $2`, [item.qty, variant.variant_id]);
       if (sizeRow) await client.query(`UPDATE variant_sizes SET stock = stock - $1 WHERE id = $2`, [item.qty, sizeRow.id]);
 
-      const unitPrice = Number(variant.price); // precio SIEMPRE desde la DB, nunca el que mande el navegador
+      let unitPrice = Number(variant.price); // precio SIEMPRE desde la DB, nunca el que mande el navegador
+      // Oferta programada vigente en este momento (el precio habitual de la base no se modifica nunca).
+      const offerPrice = await Pricing.activeOfferPrice(client, variant.product_id, unitPrice);
+      if (offerPrice !== null) unitPrice = offerPrice;
       const lineTotal = unitPrice * item.qty;
       subtotal += lineTotal;
 
@@ -188,6 +192,28 @@ router.post("/orders", async (req, res) => {
         quantity: item.qty,
         lineTotal,
       });
+    }
+
+    // Cupón de descuento (opcional): se valida acá, en el servidor, con el cupón bloqueado para que el
+    // máximo de usos no se pueda superar con compras simultáneas. Baja el precio unitario de las líneas que
+    // corresponden, así que Mercado Pago (que cobra desde order_items) cobra el monto ya descontado.
+    let couponApplied = null;
+    const rawCoupon = req.body.couponCode;
+    if (rawCoupon !== undefined && rawCoupon !== null && rawCoupon !== "") {
+      const code = Pricing.normCode(rawCoupon);
+      const coupon = Pricing.COUPON_CODE_RE.test(code) && (await Pricing.hasTable(client, "coupons"))
+        ? (await client.query(`SELECT * FROM coupons WHERE code = $1 FOR UPDATE`, [code])).rows[0] : null;
+      if (!coupon) throw new OrderError(409, "El cupón no es válido.", { coupon: true });
+      const calc = Pricing.applyCoupon(coupon, resolvedItems, await Pricing.couponProducts(client, coupon));
+      // El cupón está bloqueado (FOR UPDATE): las compras simultáneas se ordenan acá y cada una ve las reservas de las anteriores.
+      const problem = Pricing.couponProblem(coupon, calc.eligibleSubtotal, null, await Pricing.couponUsage(client, coupon.id));
+      if (problem) throw new OrderError(409, problem, { coupon: true });
+      calc.lines.forEach((l, i) => {
+        resolvedItems[i].unitPrice = l.unitPrice;
+        resolvedItems[i].lineTotal = round2(l.unitPrice * resolvedItems[i].quantity);
+      });
+      subtotal = round2(resolvedItems.reduce((acc, it) => acc + it.lineTotal, 0));
+      couponApplied = { id: coupon.id, code: coupon.code, amount: calc.discount };
     }
 
     // Costo de envío SIEMPRE recalculado/validado en el backend — nunca se
@@ -249,6 +275,10 @@ router.post("/orders", async (req, res) => {
       }
     }
 
+    if (couponApplied) {
+      await client.query(`INSERT INTO coupon_redemptions (coupon_id, order_id, code, amount) VALUES ($1,$2,$3,$4)`, [couponApplied.id, order.id, couponApplied.code, couponApplied.amount]);
+    }
+
     for (const it of resolvedItems) {
       await client.query(
         `INSERT INTO order_items
@@ -274,6 +304,7 @@ router.post("/orders", async (req, res) => {
       },
       discount,
       total,
+      coupon: couponApplied ? { code: couponApplied.code, amount: couponApplied.amount } : null,
       items: resolvedItems,
     });
   } catch (err) {
