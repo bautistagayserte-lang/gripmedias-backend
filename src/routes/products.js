@@ -1,5 +1,6 @@
 const express = require("express");
 const { pool } = require("../db/pool");
+const Pricing = require("../lib/pricing");
 
 const router = express.Router();
 
@@ -65,6 +66,12 @@ async function fetchExtras(productIds) {
 }
 const extrasFor = (all, id) => ({ sizeStock: all.sizeStock, images: all.images[id] || [] });
 
+/* Ofertas programadas vigentes (price = oferta, comparePrice = precio habitual). Si la tabla todavía no existe
+   o falla, se devuelve vacío y la API responde exactamente como antes. */
+async function offersSafe() {
+  try { return await Pricing.activeOffersMap(pool); } catch (err) { return {}; }
+}
+
 async function fetchAllProducts() {
   const productsRes = await pool.query(
     `SELECT p.*, c.name AS category_name
@@ -79,7 +86,8 @@ async function fetchAllProducts() {
     (variantsByProduct[v.product_id] = variantsByProduct[v.product_id] || []).push(v);
   }
   const extras = await fetchExtras();
-  return productsRes.rows.map((p) => shapeProduct(p, variantsByProduct[p.id] || [], extrasFor(extras, p.id)));
+  const shaped = productsRes.rows.map((p) => shapeProduct(p, variantsByProduct[p.id] || [], extrasFor(extras, p.id)));
+  return Pricing.applyOffersToProducts(shaped, await offersSafe());
 }
 
 // GET /products
@@ -107,7 +115,8 @@ router.get("/products/:id", async (req, res) => {
     }
     const variantsRes = await pool.query(`SELECT * FROM variants WHERE product_id = $1`, [req.params.id]);
     const extras = await fetchExtras();
-    res.json({ product: shapeProduct(productRes.rows[0], variantsRes.rows, extrasFor(extras, req.params.id)) });
+    const one = shapeProduct(productRes.rows[0], variantsRes.rows, extrasFor(extras, req.params.id));
+    res.json({ product: Pricing.applyOffersToProducts([one], await offersSafe())[0] });
   } catch (err) {
     console.error("[GET /products/:id]", err);
     res.status(500).json({ error: "No se pudo obtener el producto" });
