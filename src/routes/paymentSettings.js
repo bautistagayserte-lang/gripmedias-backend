@@ -1,73 +1,60 @@
-/* GRIP SPORTS — configuración de pagos: descuento por transferencia bancaria.
-   Fuente de verdad: tabla payment_settings (una sola fila, id = 1). Se lee SIEMPRE en el servidor.
-   Si la tabla todavía no existe (o no hay fila), el descuento queda DESACTIVADO (10% guardado como valor inicial). */
+/* GRIP SPORTS — configuración de pagos (descuento por transferencia).
+     GET  /payment-settings          público: solo { transferDiscount: { enabled, percent } } para mostrar en la tienda.
+                                     El precio que se cobra lo calcula SIEMPRE el servidor al crear el pedido (orders.js).
+     GET  /admin/payment-settings    requiere sesión de administrador
+     POST /admin/payment-settings    requiere sesión de administrador: { transferDiscountEnabled: bool, transferDiscountPercent: 0..100 }
+   Solo toca la tabla nueva payment_settings. No modifica pedidos, productos, stock ni pagos. */
 "use strict";
-const fs = require("fs");
-const path = require("path");
-const P = require("./pricing");
+const express = require("express");
+const { pool } = require("../db/pool");
+const A = require("../admin/auth");
+const S = require("../lib/paymentSettings");
 
-const DEFAULTS = Object.freeze({ enabled: false, percent: 10 });
-const round2 = P.round2;
+const router = express.Router();
+const noStore = (req, res, next) => { res.set("Cache-Control", "no-store"); res.set("X-Content-Type-Options", "nosniff"); next(); };
+const view = (s) => ({ enabled: s.enabled, percent: s.percent });
 
-/* Valida un porcentaje que llega del panel: número (o texto numérico), entre 0 y 100, máximo 2 decimales. */
-function parsePercent(v) {
-  let n;
-  if (typeof v === "number") n = v;
-  else if (typeof v === "string" && /^\d{1,3}([.,]\d{1,2})?$/.test(v.trim())) n = Number(v.trim().replace(",", "."));
-  else return null;
-  if (!Number.isFinite(n) || n < 0 || n > 100) return null;
-  if (Math.round(n * 100) / 100 !== n) return null;
-  return n;
-}
-
-/* Lee la configuración. db = pool o cliente de transacción. Nunca falla por tabla inexistente. */
-async function read(db) {
-  if (!(await P.hasTable(db, "payment_settings"))) return { enabled: DEFAULTS.enabled, percent: DEFAULTS.percent, configured: false, updatedAt: null, updatedBy: null };
-  const r = (await db.query(`SELECT transfer_discount_enabled AS enabled, transfer_discount_percent AS percent, updated_at, updated_by FROM payment_settings WHERE id = 1`)).rows[0];
-  if (!r) return { enabled: DEFAULTS.enabled, percent: DEFAULTS.percent, configured: false, updatedAt: null, updatedBy: null };
-  const pct = parsePercent(Number(r.percent));
-  return {
-    enabled: r.enabled === true || r.enabled === 1 || r.enabled === "t" || r.enabled === "true",
-    percent: pct === null ? DEFAULTS.percent : pct,
-    configured: true,
-    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null,
-    updatedBy: r.updated_by || null,
-  };
-}
-
-/* Porcentaje que efectivamente se descuenta hoy en una transferencia (0 si está desactivado). */
-function effectivePercent(s) { return s && s.enabled && s.percent > 0 ? s.percent : 0; }
-
-/* Descuento por transferencia sobre (productos + envío). Mismo redondeo que el cálculo anterior (round2). */
-function transferDiscount(preDiscountTotal, settings) {
-  const pct = effectivePercent(settings);
-  return pct > 0 ? round2(preDiscountTotal * (pct / 100)) : 0;
-}
-
-/* Crea la tabla nueva si falta (idempotente, mismo mecanismo que 003_growth.sql). */
-let schemaPromise = null;
-function ensureSchema(pool) {
-  if (!schemaPromise) {
-    schemaPromise = (async () => {
-      const sql = fs.readFileSync(path.join(__dirname, "../db/migrations/004_payment_settings.sql"), "utf8")
-        .split("\n").filter((l) => !/^\s*--/.test(l)).join("\n");
-      for (const stmt of sql.split(";").map((s) => s.trim()).filter(Boolean)) await pool.query(stmt);
-    })().catch((err) => { schemaPromise = null; throw err; });
+router.get("/payment-settings", noStore, async (req, res) => {
+  try {
+    res.json({ transferDiscount: view(await S.read(pool)) });
+  } catch (err) {
+    console.error("[payment-settings]", err.message);
+    // ante cualquier falla: descuento desactivado (nunca se muestra un descuento que no se pueda confirmar)
+    res.json({ transferDiscount: { enabled: false, percent: S.DEFAULTS.percent }, degraded: true });
   }
-  return schemaPromise;
+});
+
+async function adminGet(req, res) {
+  await S.ensureSchema(pool);
+  const s = await S.read(pool);
+  res.json({ transferDiscount: { enabled: s.enabled, percent: s.percent }, updatedAt: s.updatedAt, updatedBy: s.updatedBy });
 }
 
-/* Guarda (siempre una sola fila). Devuelve la configuración guardada. */
-async function save(pool, { enabled, percent }, actor) {
-  await ensureSchema(pool);
-  await pool.query(
-    `INSERT INTO payment_settings (id, transfer_discount_enabled, transfer_discount_percent, updated_at, updated_by)
-     VALUES (1, $1, $2, $3, $4)
-     ON CONFLICT (id) DO UPDATE SET transfer_discount_enabled = EXCLUDED.transfer_discount_enabled,
-       transfer_discount_percent = EXCLUDED.transfer_discount_percent, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by`,
-    [!!enabled, percent, new Date(), actor || null]
-  );
-  return read(pool);
+async function adminSave(req, res) {
+  const b = req.body || {};
+  if (typeof b.transferDiscountEnabled !== "boolean") return res.status(400).json({ error: "Indicá si el descuento está activado o desactivado." });
+  const percent = S.parsePercent(b.transferDiscountPercent);
+  if (percent === null) return res.status(400).json({ error: "El porcentaje debe ser un número entre 0 y 100 (hasta 2 decimales)." });
+  await S.ensureSchema(pool);
+  const before = await S.read(pool);
+  const after = await S.save(pool, { enabled: b.transferDiscountEnabled, percent }, req.admin.username);
+  await A.audit(req.admin.username, "config_pagos", req.admin.ip, {
+    antes: { activado: before.enabled, porcentaje: before.percent }, despues: { activado: after.enabled, porcentaje: after.percent },
+  });
+  res.json({ transferDiscount: { enabled: after.enabled, percent: after.percent }, updatedAt: after.updatedAt, updatedBy: after.updatedBy });
 }
 
-module.exports = { DEFAULTS, parsePercent, read, effectivePercent, transferDiscount, ensureSchema, save };
+const wrap = (fn) => async (req, res) => {
+  try { await fn(req, res); } catch (err) {
+    console.error("[payment-settings]", err.message);
+    res.status(503).json({ error: "No se pudo completar la operación. Probá de nuevo." });
+  }
+};
+
+if (A.getConfig().enabled) {
+  const guard = [noStore, A.requireAdmin];
+  router.get("/admin/payment-settings", ...guard, wrap(adminGet));
+  router.post("/admin/payment-settings", ...guard, wrap(adminSave));
+}
+
+module.exports = router;
