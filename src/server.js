@@ -6,6 +6,7 @@ const productsRouter = require("./routes/products");
 const ordersRouter = require("./routes/orders");
 const paymentsRouter = require("./routes/payments");
 const shippingRouter = require("./routes/shipping");
+const paymentSettingsRouter = require("./routes/paymentSettings");
 const { pool } = require("./db/pool");
 
 const app = express();
@@ -50,6 +51,7 @@ app.use(productsRouter);
 app.use(ordersRouter);
 app.use(paymentsRouter);
 app.use(shippingRouter);
+app.use(paymentSettingsRouter);
 
 // ⚠️ TEMPORAL — diagnóstico protegido (solo se habilita si existe DIAG_TOKEN).
 // Para eliminarlo: borrar DIAG_TOKEN en Render, src/diagnostico.js y esta línea.
