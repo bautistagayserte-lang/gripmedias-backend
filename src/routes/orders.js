@@ -2,10 +2,12 @@ const express = require("express");
 const crypto = require("crypto");
 const { pool } = require("../db/pool");
 const Pricing = require("../lib/pricing"); // ofertas programadas y cupones (precio efectivo)
+const PaySettings = require("../lib/paymentSettings"); // descuento por transferencia configurable desde el administrador
 
 const router = express.Router();
 
-const TRANSFERENCIA_DISCOUNT_RATE = 0.1; // 10%, aplicado sobre productos + envío
+// El descuento por transferencia ya no es fijo: lo define el administrador (tabla payment_settings, desactivado por defecto)
+// y se aplica sobre productos + envío. Ver lib/paymentSettings.js.
 
 /* Tarifas FIJAS de envío (ARS). Ya no se cotiza contra Correo Argentino.
    Es la única fuente de verdad del costo de envío: nunca se usa un
@@ -221,9 +223,12 @@ router.post("/orders", async (req, res) => {
     const shippingResolved = resolveShippingCost(shipping);
     const shippingCost = shippingResolved.cost;
 
-    // Descuento por transferencia: 10% sobre (productos + envío).
+    // Descuento por transferencia: porcentaje configurado en el administrador, sobre (productos + envío).
+    // Solo con transferencia y solo si está activado; se lee acá, en el servidor (nunca del navegador).
     const preDiscountTotal = subtotal + shippingCost;
-    const discount = payment.method === "transferencia" ? round2(preDiscountTotal * TRANSFERENCIA_DISCOUNT_RATE) : 0;
+    const paySettings = payment.method === "transferencia" ? await PaySettings.read(client) : null;
+    const transferPercent = paySettings ? PaySettings.effectivePercent(paySettings) : 0;
+    const discount = paySettings ? PaySettings.transferDiscount(preDiscountTotal, paySettings) : 0;
     const total = round2(preDiscountTotal - discount);
 
     const status = payment.method === "transferencia" ? "payment_pending" : "pending";
@@ -303,6 +308,7 @@ router.post("/orders", async (req, res) => {
         productName: shippingResolved.productName,
       },
       discount,
+      transferDiscountPercent: transferPercent,
       total,
       coupon: couponApplied ? { code: couponApplied.code, amount: couponApplied.amount } : null,
       items: resolvedItems,
